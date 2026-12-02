@@ -138,6 +138,15 @@ def hz_to_theta(f):
     return np.log2(np.asarray(f, float) / TONE_F0) / TONE_SLOPE
 
 
+def heard_tone(f_hz, vol):
+    """The tone the animal hears, in units of theta: the commanded tone where the speaker was
+    on, NaN where it was off (silence). Works on any shape; ``vol`` is the speaker flag."""
+    f = np.asarray(f_hz, float)
+    on = np.nan_to_num(np.asarray(vol, float)) > 0.5
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(on & (f > 0), hz_to_theta(np.where(f > 0, f, 1.0)), np.nan)
+
+
 def aligned(x, frames, pre, post):
     """Rows of ``x`` around each frame: shape ``(len(frames), pre + post)``, NaN off the ends.
     Column ``pre`` is the frame itself."""
@@ -1335,7 +1344,9 @@ def success_events(D, min_gap_s=2.0, water_quiet_s=5.0):
 
     Every event also needs ``water_quiet_s`` without water before it (except the two rewarded
     kinds, where water IS the event). Returns a DataFrame (kind, session, trial row or -1,
-    offset) and windows ``{"L","RUN","B","WAT"}`` cut ``evp`` before to ``evq`` after."""
+    offset) and windows ``{"L","RUN","B","WAT","F","V"}`` cut ``evp`` before to ``evq`` after
+    (``F`` the commanded tone in Hz, ``V`` the speaker flag: ``heard_tone(F, V)`` is what the
+    animal heard)."""
     T, W, sr = D.T, D.W, _S.sr
     use = T.use
     rows_l, kind_l, off_l = [], [], []
@@ -1360,7 +1371,8 @@ def success_events(D, min_gap_s=2.0, water_quiet_s=5.0):
             rows_l.append(r_); kind_l.append("silent: brain met"); off_l.append(bf - s)
     E = pd.DataFrame(dict(kind=kind_l, row=rows_l, off=np.asarray(off_l, float)))
     E["i"] = T.loc[E.row, "i"].to_numpy()
-    win = {k: recut(W[k], E.row.to_numpy(), E.off.to_numpy()) for k in ["L", "RUN", "B", "WAT"]}
+    win = {k: recut(W[k], E.row.to_numpy(), E.off.to_numpy())
+           for k in ["L", "RUN", "B", "WAT", "F", "V"]}
     X = D.X
     keep = ((X.since_water >= water_quiet_s) & (X.to_onset >= min_gap_s)).to_numpy()
     Ex = pd.DataFrame(dict(kind="between trials", row=-1, off=np.nan, i=X.i.to_numpy()[keep]))
@@ -1417,6 +1429,122 @@ def lick_bouts_between_trials(D, quiet_s=1.0, water_quiet_s=5.0, half_s=2.0, see
     np.savez(fp, **res)
     return ({"B": res["bB"], "L": res["bL"], "i": res["bi"]},
             {"B": res["cB"], "L": res["cL"], "i": res["ci"]})
+
+
+def same_sound_controls(D, E, win, clear_s=1.0, min_gap_s=2.0, water_quiet_s=5.0,
+                        tone_tol=0.01):
+    """Fake-trial brain crossings, each paired with the SAME moment of the SAME library trace on
+    the other fake trials that played it, where the brain did NOT meet the rule.
+
+    A library trace is replayed sample for sample, so at a fixed time after onset every playback
+    of it plays the same tone. For each ``fake: brain met`` event of ``success_events`` (trace
+    known, ``lib >= 0``) a control is every other playback of that trace, at the same offset
+    after onset, that
+
+    * is still running ``min_gap_s`` later (no library reward or time-out inside the window,
+      the rule the event itself had to pass),
+    * has no brain run of ``HOLD`` frames >= theta within ``clear_s`` either side,
+    * had no water in the ``water_quiet_s`` before, and
+    * played the same tone as the event, sample for sample, from ``clear_s`` before to
+      ``min_gap_s`` after (heard tone within ``tone_tol`` theta, speaker state identical). This
+      drops playbacks from sessions with a different theta: the library is stored in raw units,
+      so the same trace at another theta is a different pitch.
+
+    The event and its controls heard the same sound; only the brain differs. Returns
+    ``(ev, ev_win, ctl, ctl_win)``: the events with >= 1 control (columns of ``E`` plus ``lib``
+    and ``n_ctl``), their windows, the controls (``ev`` = position in ``ev``, ``row``, ``off``,
+    ``i``) and theirs -- every window cut like ``success_events`` (keys ``L B F V RUN WAT``)."""
+    T, W, sr, pre = D.T, D.W, _S.sr, _S.pre
+    keys = ["L", "B", "F", "V", "RUN", "WAT"]
+    sel = np.flatnonzero((E.kind == "fake: brain met").to_numpy())
+    clear, gap, wq = int(round(clear_s * sr)), min_gap_s * sr, int(water_quiet_s * sr)
+    span = max(clear, int(round(min_gap_s * sr)))
+    fk = T[T.use & (T.type == "fake") & (T.lib >= 0)]
+    by_lib = {k: g.index.to_numpy() for k, g in fk.groupby("lib")}
+    ev_pos, ctl = [], []
+    for p in sel:
+        r_, off = int(E.row.iloc[p]), int(E.off.iloc[p])
+        lid = int(T.loc[r_, "lib"])
+        if lid < 0:
+            continue
+        ta, tb = pre + off - clear, min(pre + off + span + 1, W["F"].shape[1])
+        h_ev = heard_tone(W["F"][r_, ta:tb], W["V"][r_, ta:tb])
+        found = []
+        for q in by_lib.get(lid, []):
+            if q == r_:
+                continue
+            tq = T.loc[q]
+            nxt = tq.rig_fire if np.isfinite(tq.rig_fire) else tq.e
+            if (nxt - (tq.s + off)) < gap:
+                continue
+            a, b = pre + off - clear, pre + off + clear + 1
+            if a < 0 or b > W["B"].shape[1] or not np.isfinite(W["B"][q, pre + off]):
+                continue
+            over = np.nan_to_num(W["B"][q, a:b].astype(float), nan=-np.inf) >= 1.0
+            st_, en_ = runs(over)
+            if np.any(en_ - st_ >= HOLD):
+                continue
+            if W["WAT"][q, max(pre + off - wq, 0):pre + off].any():
+                continue
+            h_q = heard_tone(W["F"][q, ta:tb], W["V"][q, ta:tb])
+            if (np.isfinite(h_q) != np.isfinite(h_ev)).any() or                     np.nanmax(np.abs(np.nan_to_num(h_q) - np.nan_to_num(h_ev)), initial=0.0) > tone_tol:
+                continue
+            found.append(q)
+        if found:
+            k = len(ev_pos)
+            ev_pos.append(p)
+            ctl += [dict(ev=k, row=int(q), off=float(off), i=int(T.loc[q, "i"])) for q in found]
+    ev = E.iloc[ev_pos].reset_index(drop=True)
+    ev["lib"] = T.loc[ev.row, "lib"].to_numpy().astype(int)
+    C = pd.DataFrame(ctl, columns=["ev", "row", "off", "i"])
+    ev["n_ctl"] = C.groupby("ev").size().reindex(range(len(ev)), fill_value=0).to_numpy()
+    ev_win = {k: win[k][ev_pos] for k in keys}
+    ctl_win = {k: recut(W[k], C.row.to_numpy(), C.off.to_numpy()) for k in keys}
+    return ev, ev_win, C, ctl_win
+
+
+def lick_rate(Lw, t_s, edges):
+    """(n, T) tongue-contact rows on the time axis ``t_s`` -> (n, bins) lick onsets per second
+    in the bins ``edges`` (s)."""
+    on = onsets(Lw)
+    width = np.diff(edges)
+    if not len(on):
+        return np.zeros((0, len(width)))
+    return np.stack([np.histogram(t_s[np.flatnonzero(r)], bins=edges)[0] / width for r in on])
+
+
+def rows_mean_by(M, groups, n):
+    """NaN-aware mean of the rows of ``M`` that share each integer label ``0 .. n-1`` ->
+    ``(n, T)`` (NaN for a label with no finite value). Averages each event's controls."""
+    M = np.asarray(M, float)
+    g = np.asarray(groups, int)
+    S = np.zeros((n, M.shape[1]))
+    N = np.zeros((n, M.shape[1]))
+    ok = np.isfinite(M)
+    np.add.at(S, g, np.where(ok, M, 0.0))
+    np.add.at(N, g, ok)
+    return np.divide(S, N, out=np.full_like(S, np.nan), where=N > 0)
+
+
+def same_sound_by_trace(ev, ev_win, ctl, ctl_win, t_s, win_s=(-0.3, 0.3)):
+    """The same-sound comparison per library trace and per event, read in one window around the
+    crossing: licks per second and the mean brain cursor, at the crossing and at its same-sound
+    moments (each event's controls are averaged first, so every event counts once).
+
+    Returns ``(per_trace, per_event)``. ``per_event``: lib, i, lick_ev, lick_ctl, brain_ev,
+    brain_ctl. ``per_trace``: the mean of those over each trace's events, plus n_ev."""
+    k = (t_s >= win_s[0]) & (t_s < win_s[1])
+    dur = k.sum() / _S.sr
+    lk_e = onsets(ev_win["L"])[:, k].sum(1) / dur
+    lk_c = rows_mean_by((onsets(ctl_win["L"])[:, k].sum(1) / dur)[:, None], ctl.ev, len(ev))[:, 0]
+    b_e = np.nanmean(ev_win["B"][:, k].astype(float), 1)
+    b_c = rows_mean_by(np.nanmean(ctl_win["B"][:, k].astype(float), 1)[:, None], ctl.ev, len(ev))[:, 0]
+    pe = pd.DataFrame(dict(lib=ev.lib.to_numpy(), i=ev.i.to_numpy(), lick_ev=lk_e, lick_ctl=lk_c,
+                           brain_ev=b_e, brain_ctl=b_c))
+    pt = pe.groupby("lib").agg(n_ev=("lib", "size"), lick_ev=("lick_ev", "mean"),
+                               lick_ctl=("lick_ctl", "mean"), brain_ev=("brain_ev", "mean"),
+                               brain_ctl=("brain_ctl", "mean"))
+    return pt.sort_values("n_ev", ascending=False), pe
 
 
 # ------------------------------------------------------------------ Q7: noticing lost control
