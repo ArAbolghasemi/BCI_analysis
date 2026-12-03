@@ -53,6 +53,9 @@ EPOCHS = {0: "off", 1: "ITI", 2: "waitForBaseline", 3: "timeout", 4: "reward", 5
 _EPOCH_FLAGS = [(6, "CE_buildingUpStats"), (1, "CE_ITI_withZ"), (2, "CE_waitForBaseline"),
                 (3, "CE_timeout"), (4, "CE_rewardDelivery"), (5, "CE_trial")]
 BETWEEN = (1, 2, 3)       # the speaker-off, between-trial epochs
+TIMED = (1, 3)            # the between-trial epochs a TIMER ends (ITI ~3 s, timeout ~4 s);
+                          # waitForBaseline ends when the live cursor is quiescent, so a window
+                          # required to stay in it selects for a high live cursor
 
 _S = SimpleNamespace(na=None, ca=None, rfs=None, R={}, DAYS={}, SESS={}, repo=None,
                      data_root=None, cache=None, sr=30.0, bin=5, pre=90, post=720, evp=90,
@@ -1383,17 +1386,23 @@ def success_events(D, min_gap_s=2.0, water_quiet_s=5.0):
 
 
 def lick_bouts_between_trials(D, quiet_s=1.0, water_quiet_s=5.0, half_s=2.0, seed=0,
-                              tag="v1"):
-    """Does licking move the decoder? The brain cursor around the start of every lick bout
-    that happens BETWEEN trials, against the same windows at random times.
+                              tag="v1", epochs=BETWEEN):
+    """The brain cursor around the start of every lick bout that happens BETWEEN trials,
+    against the same windows at random times.
 
     A bout starts with a tongue contact after at least ``quiet_s`` without one. It is kept only
-    if the whole window (``half_s`` either side) lies in the speaker-off, between-trial epochs,
-    with no water in the ``water_quiet_s`` before it. The control draws the same number of
-    window centres at random from frames meeting the same conditions, in the same sessions,
-    excluding the second either side of any lick. Returns ``(bouts, control)``: dicts with the
-    brain cursor (θ) and licks around each centre, and its session. Cached."""
-    fp = _S.cache / f"lickbout_{D.mouse}_{tag}_q{quiet_s:g}_w{water_quiet_s:g}_h{half_s:g}.npz"
+    if the whole window (``half_s`` either side) lies in the speaker-off epochs ``epochs``, with
+    no water in the ``water_quiet_s`` before it. The control draws the same number of window
+    centres at random from frames meeting the same conditions, in the same sessions, excluding
+    the second either side of any lick. Returns ``(bouts, control)``: dicts with the brain
+    cursor (θ) and licks around each centre, and its session. Cached.
+
+    ``epochs=TIMED`` (ITI and timeout only) removes a selection that ``BETWEEN`` carries:
+    waitForBaseline lasts until the live cursor is quiescent, so a window that must stay inside
+    it is kept more often when the live cursor is high."""
+    etag = "" if tuple(epochs) == tuple(BETWEEN) else "_e" + "".join(str(int(e)) for e in epochs)
+    fp = _S.cache / (f"lickbout_{D.mouse}_{tag}_q{quiet_s:g}_w{water_quiet_s:g}_h{half_s:g}"
+                     f"{etag}.npz")
     if fp.exists() and not _S.recompute:
         z = np.load(fp)
         return ({"B": z["bB"], "L": z["bL"], "i": z["bi"]},
@@ -1405,7 +1414,7 @@ def lick_bouts_between_trials(D, quiet_s=1.0, water_quiet_s=5.0, half_s=2.0, see
     out = {k: [] for k in ["bB", "bL", "bi", "cB", "cL", "ci"]}
     for i in sorted(D.T[D.T.use].i.unique()):
         F = frames(D.mouse, i)
-        elig = np.isin(F.epoch, BETWEEN) & F.in_exp & np.isfinite(F.B) & (np.nan_to_num(F.vol) < 0.5)
+        elig = np.isin(F.epoch, epochs) & F.in_exp & np.isfinite(F.B) & (np.nan_to_num(F.vol) < 0.5)
         # a frame is a valid centre if the whole window is eligible and no water came before it
         okw = np.convolve(elig.astype(int), np.ones(2 * h + 1, int), "same") == 2 * h + 1
         wat = np.convolve(F.water.astype(int), np.ones(wq, int), "full")[:F.nf] > 0
@@ -1664,3 +1673,786 @@ def solution_index(D, NR, t_from_s=0.5, t_to_s=3.0):
             x = np.nanmean(NR.PROJ[r_, lo:hi], 0)
             out[r_] = float((x - a_) @ u / (u @ u))
     return out, pd.Series(base)
+
+
+
+# ================================================================== Q10 / Q11
+# Q10  What carries the tone's pull on the brain cursor (fig13)?
+# Q11  Licking and the decoder axis: which way does it run?
+#
+# Most tests rest on one estimator: a lagged linear regression -- a temporal kernel -- of a
+# response on rectified changes of the HEARD tone, fitted on fake trials. There the tone is a
+# library trace the brain cannot influence, so the kernel is the tone's effect on the response,
+# not a closed loop. Each trial is demeaned on its own (a per-trial intercept), trials are
+# pooled, and intervals come from resampling sessions.
+
+STILL_RUN = 0.2           # running below this (session-normalised speed) counts as still
+
+
+def lag_matrix(x, lags):
+    """Column k holds ``x[t - lags[k]]``, zero where that index falls outside ``x``: with a
+    positive lag the response at t is read against the signal that many frames EARLIER."""
+    x = np.asarray(x, float)
+    n = len(x)
+    out = np.zeros((n, len(lags)))
+    for k, L in enumerate(lags):
+        L = int(L)
+        if abs(L) >= n:
+            continue
+        if L >= 0:
+            out[L:, k] = x[:n - L]
+        else:
+            out[:n + L, k] = x[-L:]
+    return out
+
+
+def tent_basis(lags, step_fr=3):
+    """Piecewise-linear (tent) basis over ``lags``: knots every ``step_fr`` frames, each row
+    sums to 1. A kernel is fitted as ``basis @ w``, so it is smooth at the knot spacing.
+
+    Needed because neighbouring lags of a smoothed tone (or of a lick train at ~7 Hz) are nearly
+    collinear: fitted lag by lag, the kernel is noisy and depends on the ridge; on the basis it is
+    stable for any ridge from 1e-6 to 1e-2 (checked on simulated responses)."""
+    lags = np.asarray(lags, float)
+    knots = np.arange(lags[0], lags[-1] + 1e-9, step_fr)
+    return np.clip(1.0 - np.abs(lags[:, None] - knots[None, :]) / step_fr, 0.0, None)
+
+
+def near_any(mask, half):
+    """True wherever any True of ``mask`` lies within ``half`` frames, either side (last axis)."""
+    from scipy.ndimage import maximum_filter1d
+    m = np.asarray(mask, bool).astype(np.uint8)
+    return maximum_filter1d(m, size=2 * int(half) + 1, axis=-1, mode="constant") > 0
+
+
+def still_frames(D, half_s=1.0, run_thr=STILL_RUN):
+    """(trials, T) True where the animal neither touched the spout nor ran (speed below
+    ``run_thr``) at any time within ``half_s`` either side. NaN running counts as running."""
+    h = int(round(half_s * _S.sr))
+    lick = near_any(D.W["L"] > 0, h)
+    run = near_any(~(np.nan_to_num(D.W["RUN"], nan=np.inf) < run_thr), h)
+    return ~lick & ~run
+
+
+def tone_change_features(ht, sigma_fr=3.0, kind="updown", levels=(-0.5, 0.0)):
+    """Rectified changes of one heard-tone segment (units of theta; NaN = silence).
+
+    The tone is smoothed first (Gaussian, ``sigma_fr`` frames): the library traces jitter from
+    frame to frame, and without smoothing a rise/fall split would mostly measure that jitter.
+    The change is ``v[t] = s[t] - s[t-1]``, 0 where either frame is silent.
+
+    ``kind="updown"``  columns [rise, fall] = [max(v, 0), min(v, 0)] (the fall column <= 0)
+    ``kind="levels"``  the rise column split by the smoothed tone level at that frame (bands
+                       cut at ``levels``, lowest first), then the fall column"""
+    s = smooth_nan(ht, sigma_fr)
+    v = np.r_[0.0, np.diff(s)]
+    v[~np.isfinite(v)] = 0.0
+    up, dn = np.maximum(v, 0.0), np.minimum(v, 0.0)
+    if kind == "updown":
+        return np.c_[up, dn]
+    edges = np.r_[-np.inf, np.asarray(levels, float), np.inf]
+    lev = np.nan_to_num(s, nan=-np.inf)
+    cols = [up * ((lev >= a) & (lev < b)) for a, b in zip(edges[:-1], edges[1:])]
+    return np.c_[np.stack(cols, 1), dn]
+
+
+def null_tone_maps(D, rows, n_null=3, seed=0):
+    """For the null: ``n_null`` maps, each pairing every fake trial with a random other fake
+    trial from ``rows`` that played a DIFFERENT library trace. Its tone stands in for the
+    trial's own tone, so whatever every trace shares (e.g. how traces move after onset) is in
+    the null as well."""
+    rng = np.random.default_rng(seed)
+    rows = np.asarray(rows)
+    lib = D.T.loc[rows, "lib"].to_numpy()
+    maps = []
+    for _ in range(n_null):
+        m = {}
+        for r_, lb in zip(rows, lib):
+            cand = rows[(rows != r_) & ((lib != lb) | (lb < 0))]
+            if len(cand):
+                m[int(r_)] = int(rng.choice(cand))
+        maps.append(m)
+    return maps
+
+
+def tone_kernel_pieces(D, rows, resp, *, lags, basis, sigma_fr=3.0, t0_s=1.0, kind="updown",
+                       levels=(-0.5, 0.0), keep=None, behaviour=False, tone_from=None,
+                       unit="session"):
+    """The pieces of one tone-kernel regression, one per fake trial.
+
+    ``resp``       response windows aligned with ``D.W`` (e.g. ``D.W["B"]``), one row per trial
+    ``basis``      (len(lags), n_basis) basis each feature's kernel is fitted on (``tent_basis``)
+    ``keep``       optional bool windows: response frames allowed (e.g. ``still_frames(D)``)
+    ``behaviour``  add the animal's own licking (lick onsets, lags -1 to +1.5 s) and running
+                   (lags -0.5 to +0.5 s) as regressors, so the tone kernel is read with them
+                   held fixed
+    ``tone_from``  optional {row: other row}: that trial's tone stands in (the null)
+    ``unit``       what the bootstrap resamples: "session" or "trial"
+
+    Columns, in order: each feature's lagged copies on the basis (the kernel: the response at
+    each lag to a unit change of the tone); then, per feature, the change accumulated since
+    onset up to just before the longest lag (the tone's history, so that a response which
+    outlasts the window -- the brain follows the tone's LEVEL -- is not forced into the kernel);
+    then time since onset (tents every 3 s: whatever every fake trial does over its course);
+    then, if asked, licking and running. The response is read from ``t0_s`` after onset to the
+    trial's end; the tone features run from onset (silence before it carries no change). Each
+    piece is demeaned within its trial. Returns a list of ``(unit, y, X)``."""
+    T, W, pre, sr = D.T, D.W, _S.pre, _S.sr
+    t0 = int(round(t0_s * sr))
+    lmax = int(np.max(lags))
+    tbasis = tent_basis(np.arange(_S.post + 1), int(3 * sr))
+    lick_lags = np.arange(-int(1.0 * sr), int(1.5 * sr) + 1)
+    lick_basis = tent_basis(lick_lags, 3)
+    run_lags = np.arange(-int(0.5 * sr), int(0.5 * sr) + 1, 3)
+    out = []
+    for r_ in np.asarray(rows):
+        t = T.loc[r_]
+        n = int(t.e - t.s)
+        src = tone_from.get(int(r_), None) if tone_from is not None else int(r_)
+        if src is None:
+            continue
+        nn = min(n, int(T.loc[src, "e"] - T.loc[src, "s"]))
+        if nn <= t0 + 15:
+            continue
+        ht = heard_tone(W["F"][src, pre:pre + nn], W["V"][src, pre:pre + nn])
+        Fe = tone_change_features(ht, sigma_fr, kind, levels)
+        hist = np.zeros((nn, Fe.shape[1]))
+        if nn > lmax + 1:
+            hist[lmax + 1:] = np.cumsum(Fe, 0)[:nn - lmax - 1]
+        X = np.c_[np.concatenate([lag_matrix(Fe[:, c], lags) @ basis for c in range(Fe.shape[1])], 1),
+                  hist, tbasis[:nn]]
+        if behaviour:
+            lk = onsets(W["L"][r_][None])[0].astype(float)
+            rn = np.nan_to_num(W["RUN"][r_].astype(float))
+            XL = (lag_matrix(lk, lick_lags) @ lick_basis)[pre:pre + nn]
+            XR = lag_matrix(rn, run_lags)[pre:pre + nn]
+            X = np.c_[X, XL, XR]
+        y = np.asarray(resp[r_, pre:pre + nn], float)
+        k = (np.arange(nn) >= t0) & np.isfinite(y)
+        if keep is not None:
+            k &= np.asarray(keep[r_, pre:pre + nn], bool)
+        if k.sum() < 15:
+            continue
+        Xk, yk = X[k], y[k]
+        out.append((int(t.i) if unit == "session" else int(r_), yk - yk.mean(), Xk - Xk.mean(0)))
+    return out
+
+
+def kernel_fit(piece_sets, n_boot=1000, ridge=1e-3, seed=0, per_unit=False):
+    """Pooled ridge least squares for one or more piece sets (e.g. matched and null) that share
+    ONE set of bootstrap draws over the resampling units, so a difference between sets gets a
+    valid interval.
+
+    Columns are standardised by their pooled standard deviation before the ridge (lambda =
+    ``ridge`` x rows), so regressors on different scales are shrunk alike, and the
+    coefficients are returned on the original scale. Returns {name: dict(beta, boot, units,
+    n_rows[, per_unit])}; ``per_unit`` adds one fit per unit (noisy; for box plots)."""
+    rng = np.random.default_rng(seed)
+    acc = {}
+    for nm, pcs in piece_sets.items():
+        d = {}
+        for g, y, X in pcs:
+            a = d.setdefault(g, [0.0, 0.0, 0])
+            a[0] = a[0] + X.T @ X
+            a[1] = a[1] + X.T @ y
+            a[2] += len(y)
+        acc[nm] = d
+    units = sorted(set.intersection(*[set(d) for d in acc.values()]))
+    if not units:
+        return {nm: None for nm in acc}
+    cnt = np.stack([np.bincount(dr, minlength=len(units))
+                    for dr in rng.integers(0, len(units), size=(n_boot, len(units)))])
+    out = {}
+    for nm, d in acc.items():
+        A = np.stack([d[u][0] for u in units])
+        b = np.stack([d[u][1] for u in units])
+        nr = np.array([d[u][2] for u in units], float)
+        sd = np.sqrt(np.maximum(np.diag(A.sum(0)) / nr.sum(), 1e-30))
+        Sd = 1.0 / sd
+        p = A.shape[1]
+
+        def solve(AA, bb, n_rows):
+            As = AA * Sd[:, None] * Sd[None, :]
+            return Sd * np.linalg.solve(As + ridge * n_rows * np.eye(p), bb * Sd)
+        res = dict(beta=solve(A.sum(0), b.sum(0), nr.sum()),
+                   boot=np.stack([solve(np.tensordot(c, A, 1), c @ b, c @ nr) for c in cnt]),
+                   units=np.array(units), n_rows=int(nr.sum()))
+        if per_unit:
+            res["per_unit"] = np.stack([solve(A[k], b[k], nr[k]) for k in range(len(units))])
+        out[nm] = res
+    return out
+
+
+def kernels_from_basis(beta, n_feat, basis):
+    """Basis weights -> kernels by lag: ``beta`` (..., p) with the ``n_feat`` feature blocks
+    first (``n_basis`` columns each) -> (..., n_feat, n_lags)."""
+    nb = basis.shape[1]
+    w = np.asarray(beta)[..., :n_feat * nb]
+    w = w.reshape(w.shape[:-1] + (n_feat, nb))
+    return w @ basis.T
+
+
+def step_response(K, signs):
+    """Kernels by lag (..., n_feat, n_lags) -> the response to a 1-theta STEP of the tone.
+
+    The regressors are the tone's frame-to-frame changes, so a step of the tone is a single
+    impulse in them and the response to it IS the kernel. ``signs`` per feature: +1 for a rise
+    column, -1 for the fall column (that column holds negative changes, so a 1-theta fall is an
+    impulse of -1): the result is the signed change of the response after a 1-theta rise, and
+    after a 1-theta fall. A value at a negative lag is structure the tone cannot have caused."""
+    return np.asarray(K) * np.asarray(signs, float)[:, None]
+
+
+def step_amp(S, lags_s, win_s=(0.5, 1.0)):
+    """Mean of a step response over a window of lags (s): the size of the tone's effect."""
+    k = (np.asarray(lags_s) >= win_s[0]) & (np.asarray(lags_s) <= win_s[1])
+    return np.asarray(S)[..., k].mean(-1)
+
+
+def tone_kernels(D, rows, resp, *, lags, kind="updown", levels=(-0.5, 0.0), keep=None,
+                 behaviour=False, n_null=3, n_boot=1000, seed=0, unit="session", ridge=1e-3,
+                 per_unit=False, t0_s=1.0, sigma_fr=3.0, basis_step=6):
+    """Matched and null tone kernels for one response, with shared bootstrap draws. Each
+    kernel is fitted on a tent basis with knots every ``basis_step`` frames (0.2 s: the tone is
+    smoothed with sigma = 0.1 s, so finer knots are not pinned down by the data and the kernel
+    alternates from knot to knot; at 0.2 s it is smooth and a simulated response is recovered
+    without bias, while a stronger ridge would bias the fall column).
+
+    Returns dict: ``S`` matched-minus-null step responses (n_feat, n_lags) -- the change of the
+    response at each lag after a 1-theta rise (rows for rises) or a 1-theta fall (last row) --,
+    ``boot`` their bootstrap draws, ``S_match`` / ``S_null`` separately, ``late`` the response
+    beyond the longest lag (the history terms, signed like ``S``), ``n_feat``, ``units``,
+    ``n_rows``, ``per_unit`` (matched-minus-null per unit, if asked)."""
+    basis = tent_basis(lags, basis_step)
+    kw = dict(lags=lags, basis=basis, sigma_fr=sigma_fr, t0_s=t0_s, kind=kind, levels=levels,
+              keep=keep, behaviour=behaviour, unit=unit)
+    pm = tone_kernel_pieces(D, rows, resp, **kw)
+    pn = []
+    for mp in null_tone_maps(D, rows, n_null, seed):
+        pn += tone_kernel_pieces(D, rows, resp, tone_from=mp, **kw)
+    fit = kernel_fit({"m": pm, "n": pn}, n_boot=n_boot, ridge=ridge, seed=seed,
+                     per_unit=per_unit)
+    if fit["m"] is None:
+        return None
+    n_feat = 2 if kind == "updown" else len(levels) + 2
+    signs = np.r_[np.ones(n_feat - 1), -1.0]
+
+    nb = basis.shape[1]
+
+    def S(b):
+        return step_response(kernels_from_basis(b, n_feat, basis), signs)
+
+    def late(b):
+        return np.asarray(b)[..., n_feat * nb:n_feat * nb + n_feat] * signs
+    Sm, Sn = S(fit["m"]["beta"]), S(fit["n"]["beta"])
+    out = dict(S=Sm - Sn, S_match=Sm, S_null=Sn, n_feat=n_feat, units=fit["m"]["units"],
+               n_rows=fit["m"]["n_rows"], boot=S(fit["m"]["boot"]) - S(fit["n"]["boot"]),
+               late=late(fit["m"]["beta"]) - late(fit["n"]["beta"]),
+               late_boot=late(fit["m"]["boot"]) - late(fit["n"]["boot"]))
+    if per_unit:
+        out["per_unit"] = S(fit["m"]["per_unit"]) - S(fit["n"]["per_unit"])
+    return out
+
+
+def tone_rise_events(D, rows, sigma_fr=3.0, min_rise=0.3, within_s=0.3, refractory_s=1.5,
+                     t0_s=1.0, post_s=1.5):
+    """Clear rises of the heard tone on fake trials -- for showing single examples only (the
+    tests use every frame, through the kernels).
+
+    A rise: the smoothed tone climbs at least ``min_rise`` theta within ``within_s``, with no
+    such climb in the ``refractory_s`` before, at least ``t0_s`` after onset and ``post_s``
+    before the trial ends. ``off`` is the first frame of the climb (from onset). Labelled by
+    what the body did: "still" (no tongue contact and running below STILL_RUN from 1 s before
+    to ``post_s`` after), "licks" (a lick onset in the ``post_s`` after, none in the second
+    before), "running" (still in the second before, running after), else "other"."""
+    T, W, pre, sr = D.T, D.W, _S.pre, _S.sr
+    w, rf, t0, pp = (int(round(x * sr)) for x in (within_s, refractory_s, t0_s, post_s))
+    out = []
+    for r_ in np.asarray(rows):
+        n = int(T.loc[r_, "e"] - T.loc[r_, "s"])
+        if n <= w + 1:
+            continue
+        ht = heard_tone(W["F"][r_, pre:pre + n], W["V"][r_, pre:pre + n])
+        s = smooth_nan(ht, sigma_fr)
+        climb = np.full(n, -np.inf)
+        climb[:n - w] = np.nan_to_num(s[w:] - s[:n - w], nan=-np.inf)
+        lk = onsets(W["L"][r_][None])[0]
+        run = np.nan_to_num(W["RUN"][r_], nan=np.inf) >= STILL_RUN
+        last = -10 ** 9
+        for c in np.flatnonzero(climb >= min_rise):
+            fresh = c - last >= rf
+            last = c
+            if not fresh or c < t0 or c + pp > n:
+                continue
+            a = pre + c
+            lk_b, lk_a = lk[a - int(sr):a].any(), lk[a:a + pp].any()
+            cont_b, cont_a = W["L"][r_, a - int(sr):a].any(), W["L"][r_, a:a + pp].any()
+            run_b, run_a = run[a - int(sr):a].any(), run[a:a + pp].any()
+            if not (cont_b or cont_a or run_b or run_a):
+                grp = "still"
+            elif lk_a and not lk_b:
+                grp = "licks"
+            elif not (run_b or cont_b) and run_a:
+                grp = "running"
+            else:
+                grp = "other"
+            out.append(dict(row=int(r_), i=int(T.loc[r_, "i"]), off=int(c),
+                            amp=float(np.nanmax(s[c:c + w + 1]) - s[c]),
+                            level=float(np.nanmax(s[c:c + w + 1])), group=grp))
+    return pd.DataFrame(out, columns=["row", "i", "off", "amp", "level", "group"])
+
+
+# ------------------------------------------------------------------ Q10 C, Q11 E: both axes
+def attach_axis_readouts(D, sim_cache, wrapup_dir=None):
+    """Both decoder axes read THE SAME WAY on every remapping session: notebook 02's ridge
+    readout ``Mhat`` of each factor (fitted inside the block where that factor was live; held
+    out on the washout r(M) = 0.92-0.96), z-scored over the session's frames.
+
+    Reading both axes through one estimator matters: the logged cursor is exact on the live
+    axis while the simulation is only approximate on the other, so a logged-live vs
+    simulated-other comparison would make whichever axis is live look better coupled to
+    anything. Adds windows ``D.W["MINT"]`` / ``D.W["MNEW"]`` (NaN outside remapping sessions)
+    and ``D.AXF[i]`` = dict(int, new, block) per session at frame level, where ``block`` is the
+    remapping block (0 intuitive, 1 rotated, 2 washout) of the trial before each frame when the
+    next trial belongs to the same block (NaN across a changeover)."""
+    T = D.T
+    D.W["MINT"] = np.full_like(D.W["B"], np.nan)
+    D.W["MNEW"] = np.full_like(D.W["B"], np.nan)
+    D.AXF = {}
+    rm = sorted(T[T.use & T.is_remap].i.unique())
+    if not rm:
+        return D
+    sys.path.insert(0, str(Path(wrapup_dir) if wrapup_dir else _S.repo / "wrapup_notebooks"))
+    import _bmi
+    _bmi.init(_S.repo, _S.data_root, [D.mouse], rep="theta", sim_cache=sim_cache,
+              day0_override={D.mouse: _S.day0[D.mouse]})
+    f_int = float(T[T.use & T.is_remap & (T.block == 0)].factor.mode().iloc[0])
+    f_new = float(T[T.use & T.is_remap & (T.block == 1)].factor.mode().iloc[0])
+    for i in rm:
+        sim = _bmi.simulate_other_axis(D.mouse, int(i))
+        pres = [float(v) for v in sim.present]
+        ins = np.isfinite(sim.fac)
+        z = {}
+        for nm, f in [("int", f_int), ("new", f_new)]:
+            m = sim.Mhat[pres.index(f)].astype(float)
+            z[nm] = (m - np.nanmean(m[ins])) / np.nanstd(m[ins])
+        g = T[T.i == i].sort_values("s")
+        s_, b_ = g.s.to_numpy(), g.block.to_numpy()
+        nf = len(z["int"])
+        k = np.searchsorted(s_, np.arange(nf), side="right") - 1
+        blk = np.full(nf, np.nan)
+        ok = (k >= 0) & (k + 1 < len(s_))
+        kk = k[ok]
+        same = b_[kk] == b_[kk + 1]
+        blk[np.flatnonzero(ok)[same]] = b_[kk][same]
+        D.AXF[int(i)] = dict(int=z["int"].astype(np.float32), new=z["new"].astype(np.float32),
+                             block=blk)
+        rows = np.flatnonzero((T.i == i).to_numpy())
+        D.W["MINT"][rows] = aligned(z["int"], T.s.to_numpy()[rows], _S.pre, _S.post)
+        D.W["MNEW"][rows] = aligned(z["new"], T.s.to_numpy()[rows], _S.pre, _S.post)
+    D.F_INT, D.F_NEW = f_int, f_new
+    return D
+
+
+def hit_axis_change(D, pre_s=1.0, end_s=0.5):
+    """Normal hits of the remapping sessions: the change of each axis readout from the second
+    before onset to the ``end_s`` before the rig fired (z units). The positive control for the
+    axis comparison: hits are selected for crossing on the live axis, so this shows what a
+    response that follows the decoder looks like in the same readouts."""
+    T, W, pre, sr = D.T, D.W, _S.pre, _S.sr
+    g = T[T.use & T.is_remap & (T.type == "normal") & T.success]
+    out = []
+    a0, e0 = int(pre_s * sr), int(end_s * sr)
+    for r_, t in g.iterrows():
+        f = int(t.rig_fire - t.s)
+        if f < e0:
+            continue
+        rec = dict(row=r_, i=int(t.i), block=int(t.block))
+        for nm, k in [("int", "MINT"), ("new", "MNEW")]:
+            rec[nm] = float(np.nanmean(W[k][r_, pre + f - e0:pre + f])
+                            - np.nanmean(W[k][r_, pre - a0:pre]))
+        out.append(rec)
+    return pd.DataFrame(out)
+
+
+def plane_angle(x_int, y_new):
+    """Direction of a response in the plane of the two axes, degrees: 0 = purely along the
+    intuitive axis, 90 = purely along the new axis."""
+    return np.degrees(np.arctan2(y_new, x_int))
+
+
+# ------------------------------------------------------------------ Q10 D: before closed loop
+def axis_readout_across_sessions(D, factor, tau=4.0, lam=0.1, cs_min=0.05, tag="v1"):
+    """One fixed linear readout of decoder axis ``factor`` for EVERY session of the animal,
+    including the sessions before it ever had closed-loop control (baseline mode: no decoder
+    ran and ``cursor_brain`` is NaN), so the tone's effect on that axis can be measured before
+    any learning.
+
+    Target: the rig's own linear readout ``M = cursor_brain_raw / decoder_angles**2`` on frames
+    where ``factor`` was live (``|decoder_angles| > cs_min``). Population: spks, per-neuron
+    z-score over the session, causal exponential filter (``tau`` frames) -- the
+    cursor-reconstruction recipe. One ridge fit (lambda = ``lam`` x frames) pools every analysed
+    non-remapping session where ``factor`` was the cursor (the packet's neurons are the same
+    tracked cells on every day). Each of those sessions is read with the fit that LEAVES IT OUT;
+    every other session with the full fit. The readout is z-scored per session.
+
+    Built this way, rather than from the packet's weights, because 0322R's analysed decoder is
+    not in the packet (its weights are a decoder used only before 2023-05-03).
+
+    Returns ``(windows, val)``: windows aligned with ``D.T`` and a table of the held-out r
+    between the readout and the rig's M on each fitted session. Cached."""
+    from scipy.signal import lfilter
+    fp = _S.cache / f"axread_{D.mouse}_{tag}_f{factor:g}_tau{tau:g}_lam{lam:g}.npz"
+    if fp.exists() and not _S.recompute:
+        z = np.load(fp, allow_pickle=True)
+        return z["W"], unpack(z["val"])
+    na, r, days = _S.na, _S.R[D.mouse], _S.DAYS[D.mouse]
+    T = D.T
+    sess_all = sorted(T.i.unique())
+    fit_sess = sorted(T[T.use & ~T.is_remap & (T.factor == factor)].i.unique())
+    a = float(np.exp(-1.0 / tau))
+
+    def popn(i):
+        X = na.load_neural(r, days[int(i)]).astype(np.float32)
+        X -= X.mean(axis=1, keepdims=True)
+        sd = X.std(axis=1, keepdims=True)
+        sd[sd == 0] = 1
+        X /= sd
+        return lfilter(np.array([1.0 - a], np.float32), np.array([1.0, -a], np.float32), X,
+                       axis=1)
+
+    def target(F):
+        good = (np.isfinite(F.Braw) & np.isfinite(F.CS) & (np.abs(F.CS) > cs_min) & F.in_exp
+                & (np.round(np.nan_to_num(F.fac)) == factor))
+        return good, F.Braw[good] / F.CS[good] ** 2
+    G, h, nr = {}, {}, {}
+    for i in fit_sess:
+        F = frames(D.mouse, i)
+        X = popn(i)[:, :F.nf]
+        good, y = target(F)
+        Xg = X[:, good].astype(np.float64)
+        Xc = Xg - Xg.mean(1)[:, None]
+        G[i], h[i], nr[i] = Xc @ Xc.T, Xc @ (y - y.mean()), int(good.sum())
+    p = next(iter(G.values())).shape[0]
+
+    def beta(excl=None):
+        ss = [i for i in fit_sess if i != excl]
+        return np.linalg.solve(sum(G[i] for i in ss) + lam * sum(nr[i] for i in ss) * np.eye(p),
+                               sum(h[i] for i in ss))
+    b_all = beta()
+    Wout = np.full(D.W["B"].shape, np.nan, np.float32)
+    val = []
+    for i in sess_all:
+        X = popn(i)
+        bb = beta(i) if i in fit_sess else b_all
+        rd = bb @ X.astype(np.float64)
+        if i in fit_sess:
+            F = frames(D.mouse, i)
+            good, y = target(F)
+            val.append(dict(i=int(i), r=float(np.corrcoef(rd[:F.nf][good], y)[0, 1]),
+                            n=int(good.sum())))
+        rz = (rd - np.nanmean(rd)) / np.nanstd(rd)
+        rows = np.flatnonzero((T.i == i).to_numpy())
+        Wout[rows] = aligned(rz, T.s.to_numpy()[rows], _S.pre, _S.post)
+    val = pd.DataFrame(val)
+    np.savez(fp, W=Wout, val=np.array(pack(val), dtype=object))
+    return Wout, val
+
+
+# ------------------------------------------------------------------ Q11: licking and the axis
+def bout_starts_between_trials(D, quiet_s=1.0, water_quiet_s=5.0, half_s=2.0, epochs=BETWEEN,
+                               sessions=None):
+    """The frames of the lick-bout starts that ``lick_bouts_between_trials`` uses (identical
+    rules), for reading other signals around them. Returns a DataFrame (i, frame)."""
+    h, q, wq = int(half_s * _S.sr), int(quiet_s * _S.sr), int(water_quiet_s * _S.sr)
+    out = []
+    for i in (sorted(D.T[D.T.use].i.unique()) if sessions is None else sessions):
+        F = frames(D.mouse, i)
+        elig = (np.isin(F.epoch, epochs) & F.in_exp & np.isfinite(F.B)
+                & (np.nan_to_num(F.vol) < 0.5))
+        okw = np.convolve(elig.astype(int), np.ones(2 * h + 1, int), "same") == 2 * h + 1
+        wat = np.convolve(F.water.astype(int), np.ones(wq, int), "full")[:F.nf] > 0
+        valid = okw & ~wat
+        lon = F.lick_on
+        prev_gap = np.r_[np.inf, np.diff(lon)]
+        b = lon[(prev_gap >= q) & valid[np.clip(lon, 0, F.nf - 1)]]
+        out += [dict(i=int(i), frame=int(f)) for f in b]
+    return pd.DataFrame(out, columns=["i", "frame"])
+
+
+def boot_diff_curve(A, ga, B, gb, n_boot=1000, seed=0, ci=95):
+    """Column-wise pooled mean of the rows of ``A`` minus that of ``B``, with an interval from
+    resampling sessions (the union of both group labels) jointly."""
+    rng = np.random.default_rng(seed)
+    A, B = np.asarray(A, float), np.asarray(B, float)
+    ga, gb = np.asarray(ga), np.asarray(gb)
+    ug = np.unique(np.r_[ga, gb])
+
+    def parts(M, g):
+        S = np.stack([np.nansum(M[g == u], 0) if (g == u).any() else np.zeros(M.shape[1])
+                      for u in ug])
+        C = np.stack([np.sum(np.isfinite(M[g == u]), 0) for u in ug])
+        return S, C
+    Sa, Ca = parts(A, ga)
+    Sb, Cb = parts(B, gb)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mu = Sa.sum(0) / Ca.sum(0) - Sb.sum(0) / Cb.sum(0)
+        bs = []
+        for _ in range(n_boot):
+            k = rng.integers(0, len(ug), len(ug))
+            bs.append(Sa[k].sum(0) / Ca[k].sum(0) - Sb[k].sum(0) / Cb[k].sum(0))
+        lo, hi = np.nanpercentile(bs, [(100 - ci) / 2, 100 - (100 - ci) / 2], axis=0)
+    return mu, lo, hi
+
+
+def onset_before_peak(t, mu, lo, peak_win=(-0.5, 0.5)):
+    """Where a significant rise begins: the peak of ``mu`` inside ``peak_win``, then back in
+    time while the interval's lower bound ``lo`` stays above zero. Returns the first time of
+    that run, or NaN if the peak itself is not above zero."""
+    t, mu, lo = np.asarray(t), np.asarray(mu), np.asarray(lo)
+    k = np.flatnonzero((t >= peak_win[0]) & (t <= peak_win[1]))
+    pk = int(k[np.nanargmax(mu[k])])
+    if not lo[pk] > 0:
+        return np.nan
+    j = pk
+    while j - 1 >= 0 and lo[j - 1] > 0:
+        j -= 1
+    return float(t[j])
+
+
+def bout_rise_times(Bw, t_s, base_win=(-2.0, -1.25), peak_win=(-0.5, 0.5), min_rise=0.3,
+                    frac=0.3):
+    """Per lick bout, when its cursor rise began relative to the first lick (s).
+
+    Baseline = mean over ``base_win``; peak = the maximum in ``peak_win``; a bout whose peak is
+    less than ``min_rise`` theta above baseline has no clear rise (NaN). The rise time is the
+    last frame before the peak at which the cursor was still at or below baseline + ``frac``
+    of the rise. On a noisy trace a fractional crossing errs LATE, so an early time is
+    conservative. Returns (times, rise heights)."""
+    t = np.asarray(t_s)
+    kb = (t >= base_win[0]) & (t <= base_win[1])
+    kp = np.flatnonzero((t >= peak_win[0]) & (t <= peak_win[1]))
+    out, pk_h = [], []
+    for row in np.asarray(Bw, float):
+        b0 = np.nanmean(row[kb])
+        if not np.isfinite(b0) or not np.isfinite(row[kp]).any():
+            out.append(np.nan)
+            pk_h.append(np.nan)
+            continue
+        p = int(kp[np.nanargmax(row[kp])])
+        rise = row[p] - b0
+        pk_h.append(rise)
+        if rise < min_rise:
+            out.append(np.nan)
+            continue
+        below = np.flatnonzero(row[:p] <= b0 + frac * rise)
+        out.append(float(t[below[-1]]) if below.size else np.nan)
+    return np.array(out), np.array(pk_h)
+
+
+def licking_with_and_without_water(D, low_brain=0.3, after_s=3.0, water_quiet_s=5.0,
+                                   rate_half_s=0.3, tag="v1", epochs=TIMED):
+    """The brain cursor against how fast the animal is licking, with and without water in its
+    mouth. Every frame is a between-trial frame with the speaker off.
+
+    ``no water``                 no valve opening in the ``water_quiet_s`` before
+    ``after water (fake)``       from the end of the reward epoch of a fake trial on which the
+                                 LIBRARY earned water to ``after_s`` later, only when the brain
+                                 cursor was low (mean < ``low_brain`` theta) in the second
+                                 before that reward: the brain neither earned it nor was high
+    ``after water (normal hit)`` the same after normal hits (the brain WAS high before)
+
+    Lick count = lick onsets within ``rate_half_s`` either side. Only frames in ``epochs`` (by
+    default the timer-ended ones, ``TIMED``: in waitForBaseline the cursor is above zero by the
+    rig's own rule). Returns one row per session x condition x lick count (0, 1, 2, 3, >= 4):
+    the mean cursor (theta) and the frames. Cached."""
+    etag = "_e" + "".join(str(int(e)) for e in epochs)
+    fp = _S.cache / (f"lickwater_{D.mouse}_{tag}_lb{low_brain:g}_a{after_s:g}"
+                     f"_w{water_quiet_s:g}_r{rate_half_s:g}{etag}.npz")
+    if fp.exists() and not _S.recompute:
+        return unpack(np.load(fp, allow_pickle=True)["R"])
+    sr = _S.sr
+    rh, aft, wq = int(round(rate_half_s * sr)), int(round(after_s * sr)), int(water_quiet_s * sr)
+    T = D.T
+    out = []
+    for i in sorted(T[T.use].i.unique()):
+        F = frames(D.mouse, i)
+        Bt = F.B / F.thr
+        elig = (np.isin(F.epoch, epochs) & F.in_exp & np.isfinite(Bt)
+                & (np.nan_to_num(F.vol) < 0.5))
+        on = np.zeros(F.nf)
+        on[F.lick_on] = 1
+        cnt = np.convolve(on, np.ones(2 * rh + 1), "same").round().astype(int)
+        wat = np.convolve(F.water.astype(int), np.ones(wq, int), "full")[:F.nf] > 0
+        cond = np.full(F.nf, "", object)
+        cond[elig & ~wat] = "no water"
+        g = T[(T.i == i) & T.success & T.water & np.isfinite(T.rig_end)]
+        for t in g.itertuples():
+            rf, re_ = int(t.rig_fire), int(t.rig_end)
+            if t.type == "fake":
+                if not np.nanmean(Bt[max(rf - int(sr), 0):rf]) < low_brain:
+                    continue
+                lab = "after water (fake)"
+            elif t.type == "normal":
+                lab = "after water (normal hit)"
+            else:
+                continue
+            k = np.arange(re_, min(re_ + aft, F.nf))
+            cond[k[elig[k]]] = lab
+        for c in ["no water", "after water (fake)", "after water (normal hit)"]:
+            for nlk in range(5):
+                k = (cond == c) & ((cnt >= 4) if nlk == 4 else (cnt == nlk))
+                if k.sum():
+                    out.append(dict(i=int(i), cond=c, licks=nlk, b=float(np.mean(Bt[k])),
+                                    n=int(k.sum())))
+    R = pd.DataFrame(out)
+    np.savez(fp, R=np.array(pack(R), dtype=object))
+    return R
+
+
+def lick_kernel_pieces(D, lags, quiet_s=1.0, water_quiet_s=5.0, min_bout_s=1.0, n_long=12,
+                       pre_s=1.5, post_s=3.0, basis_step=3, epochs=TIMED, resp=None, rows=None,
+                       sessions=None, min_rows=300):
+    """Between trials (speaker off, no water in the ``water_quiet_s`` before, frames in
+    ``epochs`` -- by default the timer-ended ones, ``TIMED``): the brain cursor regressed on the
+    lick train split in two -- an impulse at the START of every bout (first lick after
+    >= ``quiet_s`` without one) and an impulse at EVERY lick (the first included) -- each with
+    its own kernel over ``lags`` (on a tent basis, knots every ``basis_step`` frames: licks come
+    at ~7 Hz, so single lags are collinear), plus running (lags -0.5 to +0.5 s) as a nuisance.
+
+    If licking itself moves the axis (or the axis carries each lick's command), every lick
+    adds the same kernel and the bout-start kernel is ~0. If the axis rises once per bout
+    (anticipation, or a push the animal makes), the bout-start kernel carries it and the
+    every-lick kernel is ~0. The two are separable because bouts differ in length. The lick
+    train is read over the whole session; only the response frames are restricted.
+
+    ``resp``  optional callable(i, F) -> per-frame response (default: the brain cursor in theta)
+    ``rows``  optional callable(i, F) -> bool, more response frames to drop (False = drop)
+
+    Also returns the ``n_long`` longest bouts (lick gaps < 0.5 s, at least ``min_bout_s``)
+    whose window lies in the same frames, as single examples. Returns ``(pieces, examples)``;
+    pieces are one per session (y, X demeaned), examples a dict of windows B, L, dur, i."""
+    sr = _S.sr
+    q, wq = int(quiet_s * sr), int(water_quiet_s * sr)
+    run_lags = np.arange(-int(0.5 * sr), int(0.5 * sr) + 1, 3)
+    basis = tent_basis(lags, basis_step)
+    pa, pb = int(pre_s * sr), int(post_s * sr)
+    pieces, ex = [], []
+    for i in (sorted(D.T[D.T.use].i.unique()) if sessions is None else sessions):
+        F = frames(D.mouse, i)
+        Bt = F.B / F.thr
+        yf = Bt if resp is None else resp(i, F)
+        wat = np.convolve(F.water.astype(int), np.ones(wq, int), "full")[:F.nf] > 0
+        elig = (np.isin(F.epoch, epochs) & F.in_exp & np.isfinite(Bt) & np.isfinite(yf)
+                & (np.nan_to_num(F.vol) < 0.5) & ~wat)
+        if rows is not None:
+            elig &= rows(i, F)
+        lon = F.lick_on
+        if len(lon) < 3 or elig.sum() < min_rows:
+            continue
+        gap = np.r_[np.inf, np.diff(lon)]
+        every = np.zeros(F.nf)
+        every[lon] = 1
+        start = np.zeros(F.nf)
+        start[lon[gap >= q]] = 1
+        X = np.c_[lag_matrix(start, lags) @ basis, lag_matrix(every, lags) @ basis,
+                  lag_matrix(np.nan_to_num(F.run.astype(float)), run_lags)]
+        y = yf[elig]
+        Xe = X[elig]
+        pieces.append((int(i), y - y.mean(), Xe - Xe.mean(0)))
+        brk = np.flatnonzero(np.diff(lon) > 0.5 * sr)
+        bs, be = np.r_[lon[0], lon[brk + 1]], np.r_[lon[brk], lon[-1]]
+        pg = np.r_[np.inf, bs[1:] - be[:-1]]
+        for s, e, g_ in zip(bs, be, pg):
+            if g_ < q or (e - s) < min_bout_s * sr or s - pa < 0 or s + pb >= F.nf:
+                continue
+            if elig[s - pa:min(e + int(0.5 * sr), s + pb)].all():
+                ex.append(dict(i=int(i), s=int(s), dur=(e - s) / sr,
+                               B=Bt[s - pa:s + pb].astype(np.float32),
+                               L=F.lick[s - pa:s + pb].astype(np.int8)))
+    ex = sorted(ex, key=lambda d: -d["dur"])[:n_long]
+    exd = dict(B=np.array([d["B"] for d in ex]) if ex else np.zeros((0, pa + pb)),
+               L=np.array([d["L"] for d in ex]) if ex else np.zeros((0, pa + pb)),
+               dur=np.array([d["dur"] for d in ex]), i=np.array([d["i"] for d in ex]))
+    return pieces, exd
+
+
+def lick_kernels(D, lags, n_boot=1000, seed=0, ridge=1e-3, basis_step=3, **kw):
+    """Fit ``lick_kernel_pieces``: returns dict ``K`` (2, n_lags) -- row 0 the bout-start
+    kernel, row 1 the every-lick kernel, in response units per lick --, ``boot`` (draws over
+    sessions), ``units``, ``n_rows`` and the long-bout examples ``ex``. None if no session
+    qualifies."""
+    pieces, ex = lick_kernel_pieces(D, lags, basis_step=basis_step, **kw)
+    if not pieces:
+        return None
+    basis = tent_basis(lags, basis_step)
+    fit = kernel_fit({"m": pieces}, n_boot=n_boot, ridge=ridge, seed=seed)["m"]
+    return dict(K=kernels_from_basis(fit["beta"], 2, basis),
+                boot=kernels_from_basis(fit["boot"], 2, basis), units=fit["units"],
+                n_rows=fit["n_rows"], ex=ex)
+
+
+def axis_frames(D, i, F, which):
+    """Frame-level readout of one axis (``"int"`` / ``"new"``) or the block label
+    (``"block"``) of a remapping session, padded or cut to the session's frame count."""
+    out = np.full(F.nf, np.nan)
+    a = D.AXF[int(i)][which]
+    n = min(len(a), F.nf)
+    out[:n] = a[:n]
+    return out
+
+
+def bout_axis_changes(D, bouts, base_s=(-2.0, -1.25), resp_s=(-0.25, 0.5)):
+    """Remapping sessions: the change of each axis readout around every between-trial lick-bout
+    start (mean over ``resp_s`` minus mean over ``base_s``, z units), with the block the bout
+    happened in (``D.AXF``, from ``attach_axis_readouts``)."""
+    sr = _S.sr
+    out = []
+    for b in bouts.itertuples():
+        ax = D.AXF.get(int(b.i)) if hasattr(D, "AXF") else None
+        if ax is None:
+            continue
+        f = int(b.frame)
+        blk = ax["block"][f] if f < len(ax["block"]) else np.nan
+        if not np.isfinite(blk):
+            continue
+        rec = dict(i=int(b.i), frame=f, block=int(blk))
+        for nm in ("int", "new"):
+            x = ax[nm].astype(float)
+            a0, a1 = f + int(base_s[0] * sr), f + int(base_s[1] * sr)
+            r0, r1 = f + int(resp_s[0] * sr), f + int(resp_s[1] * sr)
+            rec[nm] = (float(np.nanmean(x[r0:r1]) - np.nanmean(x[a0:a1]))
+                       if a0 >= 0 and r1 <= len(x) else np.nan)
+        out.append(rec)
+    return pd.DataFrame(out, columns=["i", "frame", "block", "int", "new"])
+
+
+def boot_plane(df, cols=("int", "new"), group="i", n_boot=1000, seed=0):
+    """Pooled means of two columns (a response on the intuitive and on the new axis) with JOINT
+    bootstrap draws over sessions, so the direction of the pair (``plane_angle``) gets an
+    interval. Returns ``(mean (2,), draws (n_boot, 2), per-session means DataFrame)``."""
+    rng = np.random.default_rng(seed)
+    g = df.groupby(group)[list(cols)]
+    S, N = g.sum(), g.count()
+    ug = S.index.to_numpy()
+    s_, n_ = S.to_numpy(float), N.to_numpy(float)
+    mu = s_.sum(0) / n_.sum(0)
+    k = rng.integers(0, len(ug), size=(n_boot, len(ug)))
+    draws = s_[k].sum(1) / n_[k].sum(1)
+    return mu, draws, g.mean()
+
+
+def lick_curve(R, cond, n_boot=1000, seed=0):
+    """From ``licking_with_and_without_water``: the frame-weighted mean cursor at each lick
+    count for one condition, with a 95 % interval from resampling sessions. Returns a
+    DataFrame (licks, b, lo, hi, n_frames, n_sessions)."""
+    rng = np.random.default_rng(seed)
+    g = R[R.cond == cond]
+    out = []
+    for nlk, gg in g.groupby("licks"):
+        bn, n = (gg.b * gg.n).to_numpy(), gg.n.to_numpy(float)
+        k = rng.integers(0, len(gg), size=(n_boot, len(gg)))
+        bs = bn[k].sum(1) / n[k].sum(1)
+        out.append(dict(licks=int(nlk), b=bn.sum() / n.sum(), lo=np.percentile(bs, 2.5),
+                        hi=np.percentile(bs, 97.5), n_frames=int(n.sum()), n_sessions=len(gg)))
+    return pd.DataFrame(out)
