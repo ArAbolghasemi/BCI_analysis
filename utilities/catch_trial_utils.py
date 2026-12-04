@@ -1956,17 +1956,23 @@ def tone_kernels(D, rows, resp, *, lags, kind="updown", levels=(-0.5, 0.0), keep
 
 
 def tone_step_events(D, rows, sign=1, sigma_fr=3.0, min_step=0.3, within_s=0.3,
-                     refractory_s=1.5, t0_s=1.0, post_s=1.5, stop_at_fire=False):
+                     refractory_s=1.5, t0_s=1.0, post_s=1.5, stop_at_fire=False, source="tone"):
     """Clear steps of the heard tone: the smoothed tone climbs (``sign`` = +1) or drops
     (``sign`` = -1) by at least ``min_step`` theta within ``within_s``, with no such step in the
     ``refractory_s`` before, at least ``t0_s`` after onset and ``post_s`` before the trial ends
     (with ``stop_at_fire``: before the reward epoch starts, so a hit's own reward never enters).
+
+    ``source="cursor"`` reads the brain cursor as the tone it commands instead (``theta_to_hz``,
+    saturation included, back in theta), whether or not the speaker played it: on a normal
+    trial that is the heard tone, on a silent trial the same signal unheard.
 
     ``off`` is the first frame of the step (from onset), ``amp`` its size (positive either way),
     ``level`` the tone it reaches. Labelled by what the body did: "still" (no tongue contact and
     running below STILL_RUN from 1 s before to ``post_s`` after), "licks" (a lick onset in the
     ``post_s`` after, none in the second before), "running" (still in the second before,
     running after), else "other"."""
+    if source not in ("tone", "cursor"):
+        raise ValueError(f"source must be 'tone' or 'cursor', not {source!r}")
     T, W, pre, sr = D.T, D.W, _S.pre, _S.sr
     sign = 1 if sign > 0 else -1
     w, rf, t0, pp = (int(round(x * sr)) for x in (within_s, refractory_s, t0_s, post_s))
@@ -1977,7 +1983,10 @@ def tone_step_events(D, rows, sign=1, sigma_fr=3.0, min_step=0.3, within_s=0.3,
             n = min(n, int(T.loc[r_, "rig_fire"] - T.loc[r_, "s"]))
         if n <= w + 1:
             continue
-        ht = heard_tone(W["F"][r_, pre:pre + n], W["V"][r_, pre:pre + n])
+        if source == "tone":
+            ht = heard_tone(W["F"][r_, pre:pre + n], W["V"][r_, pre:pre + n])
+        else:
+            ht = hz_to_theta(theta_to_hz(W["B"][r_, pre:pre + n]))
         s = smooth_nan(ht, sigma_fr)
         climb = np.full(n, -np.inf)
         climb[:n - w] = np.nan_to_num(sign * (s[w:] - s[:n - w]), nan=-np.inf)
@@ -2786,3 +2795,107 @@ def tone_kernel_prediction(D, rows, K, lags, sigma_fr=3.0):
             yh[lmax + 1:] += h_rise * cs[:, 0] + h_fall * cs[:, 1]
         Y[r_, pre:pre + n] = yh
     return Y
+
+
+# ------------------------------------------------------------------ Q12: is the early push the sound?
+def tone_kernels_sets(D, sets, resp, *, lags, kind="updown", levels=(-0.5, 0.0), n_null=3,
+                      n_boot=1000, seed=0, unit="session", ridge=1e-3, t0_s=1.0, sigma_fr=3.0,
+                      basis_step=6, covariate=None, per_unit=False):
+    """``tone_kernels`` for several selections fitted side by side with ONE set of bootstrap
+    draws over the units they share, so the difference between two selections (still frames
+    against every frame, one block against another on the same days) gets a paired interval.
+    Selections must share their units (sessions): units missing from any selection are dropped
+    from all of them.
+
+    ``sets``       {name: dict(rows=fake-trial rows, keep=None or bool windows like D.W)}
+    ``covariate``  optional {unit: value} (e.g. the remapping day of each session). Each
+                   feature's lagged columns get a second copy multiplied by the unit's value
+                   minus the mean over the selection's units: ``S`` is then the response at the
+                   average value and ``S_trend`` its change per unit of the covariate (a linear
+                   drift of the whole step response, read with the same null and bootstrap).
+
+    ``per_unit``   adds ``per_unit``: one fit per unit, matched minus null (noisy; for display).
+
+    Returns {name: dict(S, boot, late, late_boot, units, n_rows, n_feat[, S_trend,
+    boot_trend][, per_unit])}, ``S`` matched minus null as in ``tone_kernels``."""
+    basis = tent_basis(lags, basis_step)
+    nb = basis.shape[1]
+    n_feat = 2 if kind == "updown" else len(levels) + 2
+    signs = np.r_[np.ones(n_feat - 1), -1.0]
+    kw = dict(lags=lags, basis=basis, sigma_fr=sigma_fr, t0_s=t0_s, kind=kind, levels=levels,
+              unit=unit)
+    pieces, p0 = {}, None
+    for nm, s in sets.items():
+        rows, keep = np.asarray(s["rows"]), s.get("keep")
+        pm = tone_kernel_pieces(D, rows, resp, keep=keep, **kw)
+        pn = []
+        for mp in null_tone_maps(D, rows, n_null, seed):
+            pn += tone_kernel_pieces(D, rows, resp, keep=keep, tone_from=mp, **kw)
+        if pm:
+            p0 = pm[0][2].shape[1]
+        if covariate is not None:
+            us = sorted({g for g, _, _ in pm})
+            c0 = float(np.mean([covariate[u] for u in us])) if us else 0.0
+
+            def aug(pcs):
+                return [(g, y, np.c_[X, (covariate[g] - c0) * X[:, :n_feat * nb]]) for g, y, X in pcs]
+            pm, pn = aug(pm), aug(pn)
+        pieces[f"{nm}|m"], pieces[f"{nm}|n"] = pm, pn
+    fit = kernel_fit(pieces, n_boot=n_boot, ridge=ridge, seed=seed, per_unit=per_unit)
+
+    def S(b):
+        return step_response(kernels_from_basis(b, n_feat, basis), signs)
+
+    def late(b):
+        return np.asarray(b)[..., n_feat * nb:n_feat * nb + n_feat] * signs
+    out = {}
+    for nm in sets:
+        m, n = fit[f"{nm}|m"], fit[f"{nm}|n"]
+        if m is None or n is None:
+            out[nm] = None
+            continue
+        d = dict(S=S(m["beta"]) - S(n["beta"]), boot=S(m["boot"]) - S(n["boot"]),
+                 late=late(m["beta"]) - late(n["beta"]),
+                 late_boot=late(m["boot"]) - late(n["boot"]), units=m["units"],
+                 n_rows=m["n_rows"], n_feat=n_feat)
+        if covariate is not None:
+            d["S_trend"] = S(m["beta"][..., p0:]) - S(n["beta"][..., p0:])
+            d["boot_trend"] = S(m["boot"][..., p0:]) - S(n["boot"][..., p0:])
+        if per_unit:
+            d["per_unit"] = S(m["per_unit"]) - S(n["per_unit"])
+        out[nm] = d
+    return out
+
+
+def event_window_contrast(WA, WB, win_s, n_boot=1000, seed=0):
+    """Plain contrast of two event sets: ``WA``, ``WB`` are {response name: ``event_windows``
+    output} (the same names, e.g. both readouts and the cursor). Each event is reduced to its
+    mean over ``win_s``; the result is the pooled mean of A minus that of B, with ONE set of
+    bootstrap draws over the sessions of either set for every response, so the difference on
+    two axes gets a direction interval (``plane_angle`` of the draws).
+
+    Returns (mu {name: float}, draws {name: (n_boot,)}, n {name: (events A, events B)})."""
+    rng = np.random.default_rng(seed)
+    names = list(WA)
+    ug = np.unique(np.r_[WA[names[0]]["i"], WB[names[0]]["i"]])
+    k = rng.integers(0, len(ug), size=(n_boot, len(ug)))
+    mu, draws, n = {}, {}, {}
+    for nm in names:
+        parts = []
+        for W_ in (WA[nm], WB[nm]):
+            t = W_["t"]
+            sel = (t >= win_s[0]) & (t <= win_s[1])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                v = np.nanmean(W_["R"][:, sel], 1) if len(W_["R"]) else np.zeros(0)
+            ok = np.isfinite(v)
+            g = np.asarray(W_["i"])
+            Sg = np.array([v[ok & (g == u)].sum() for u in ug])
+            Cg = np.array([(ok & (g == u)).sum() for u in ug], float)
+            parts.append((Sg, Cg, int(ok.sum())))
+        (Sa, Ca, na), (Sb, Cb, nb_) = parts
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mu[nm] = Sa.sum() / Ca.sum() - Sb.sum() / Cb.sum()
+            draws[nm] = Sa[k].sum(1) / Ca[k].sum(1) - Sb[k].sum(1) / Cb[k].sum(1)
+        n[nm] = (na, nb_)
+    return mu, draws, n
